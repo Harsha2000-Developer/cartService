@@ -8,10 +8,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import com.ecommerce.cartservice.events.CartEvents;
-import com.ecommerce.cartservice.events.Topics;
-import com.ecommerce.cartservice.persistence.KnownProductRepository;
-import com.ecommerce.cartservice.persistence.KnownUserRepository;
+import com.ecommerce.cartservice.event.KafkaTopics;
+import com.ecommerce.cartservice.event.outgoing.CartEvents;
+import com.ecommerce.cartservice.repository.ProductCopyRepository;
+import com.ecommerce.cartservice.repository.UserCopyRepository;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -61,9 +61,9 @@ class CartIntegrationTest {
     @Autowired
     private KafkaAdmin kafkaAdmin;
     @Autowired
-    private KnownUserRepository users;
+    private UserCopyRepository userCopyRepository;
     @Autowired
-    private KnownProductRepository products;
+    private ProductCopyRepository productCopyRepository;
     @Autowired
     private JsonMapper json;
     @MockitoBean
@@ -79,7 +79,7 @@ class CartIntegrationTest {
                 ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaAdmin.getConfigurationProperties().get("bootstrap.servers"),
                 ConsumerConfig.GROUP_ID_CONFIG, "test-" + UUID.randomUUID(),
                 ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest"), new StringDeserializer(), new StringDeserializer());
-        consumer.subscribe(List.of(Topics.CARTS));
+        consumer.subscribe(List.of(KafkaTopics.CARTS));
         poller = Thread.ofVirtual().start(() -> {
             while (polling) {
                 consumer.poll(Duration.ofMillis(200)).forEach(received::add);
@@ -98,11 +98,11 @@ class CartIntegrationTest {
     void cartFollowsUsersProductsAndOrders() throws Exception {
         UUID user = UUID.randomUUID();
         UUID lamp = UUID.randomUUID();
-        publish(Topics.USERS, user, "com.ecommerce.users.UserRegistered",
+        publish(KafkaTopics.USERS, user, "com.ecommerce.users.UserRegistered",
                 "{\"userId\":\"%s\",\"name\":\"Ada\"}".formatted(user));
-        publish(Topics.PRODUCTS, lamp, "com.ecommerce.products.ProductCreated",
+        publish(KafkaTopics.PRODUCTS, lamp, "com.ecommerce.products.ProductCreated",
                 "{\"productId\":\"%s\",\"name\":\"Lamp\",\"price\":24.99,\"active\":true,\"revision\":0}".formatted(lamp));
-        await().atMost(Duration.ofSeconds(20)).until(() -> users.existsById(user) && products.existsById(lamp));
+        await().atMost(Duration.ofSeconds(20)).until(() -> userCopyRepository.existsById(user) && productCopyRepository.existsById(lamp));
 
         String body = mvc.perform(put("/api/v1/carts/" + user + "/items/" + lamp).with(customer(user))
                         .contentType(MediaType.APPLICATION_JSON).content("{\"quantity\":2}"))
@@ -117,15 +117,15 @@ class CartIntegrationTest {
         assertThat(changed.get("data").get("items").get(0).get("quantity").asInt()).isEqualTo(2);
 
         // A price change shows up in the cart.
-        publish(Topics.PRODUCTS, lamp, "com.ecommerce.products.ProductUpdated",
+        publish(KafkaTopics.PRODUCTS, lamp, "com.ecommerce.products.ProductUpdated",
                 "{\"productId\":\"%s\",\"name\":\"Lamp\",\"price\":20.00,\"active\":true,\"revision\":1}".formatted(lamp));
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> mvc.perform(get("/api/v1/carts/me").with(customer(user)))
                 .andExpect(jsonPath("$.total").value(40.0)));
 
         // A confirmation for an older revision keeps the cart; the bought revision empties it.
-        publish(Topics.ORDERS, UUID.randomUUID(), "com.ecommerce.orders.OrderConfirmed",
+        publish(KafkaTopics.ORDERS, UUID.randomUUID(), "com.ecommerce.orders.OrderConfirmed",
                 "{\"orderId\":\"%s\",\"customerId\":\"%s\",\"cartRevision\":%d}".formatted(UUID.randomUUID(), user, revision - 1));
-        publish(Topics.ORDERS, UUID.randomUUID(), "com.ecommerce.orders.OrderConfirmed",
+        publish(KafkaTopics.ORDERS, UUID.randomUUID(), "com.ecommerce.orders.OrderConfirmed",
                 "{\"orderId\":\"%s\",\"customerId\":\"%s\",\"cartRevision\":%d}".formatted(UUID.randomUUID(), user, revision));
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> mvc.perform(get("/api/v1/carts/me").with(customer(user)))
                 .andExpect(jsonPath("$.items").isEmpty()));
